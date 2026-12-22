@@ -36,7 +36,7 @@ __maintainer__ = "QE "
 __email__ = "markus.steichele@novotechnik.de"
 __status__ = "WIP"
 
-
+import argparse
 import time
 from datetime import datetime, timedelta
 import time
@@ -58,6 +58,11 @@ from cantools.database.can import Message
 from cantools.database.can.signal import Signal
 from cantools.database.conversion import LinearConversion
 import yaml
+
+import json
+
+import os
+import signal
 
 
 
@@ -148,7 +153,7 @@ class Canbridge:
     #  @return ModbusClient‑Instanz.
     def get_connection(self, ip):
         if ip not in self.connection_cache:
-            self.connection_cache[ip] = ModbusClient(host=ip, port=self.port, auto_open=True, timeout= self.cycle * 1.2)
+            self.connection_cache[ip] = ModbusClient(host=ip, port=self.port, auto_open=True, timeout= self.cycle * 2)
         return self.connection_cache[ip]
 
     ## @brief Liest Prozess‑ oder Diagnosedaten eines IO‑Link‑Ports aus.
@@ -175,44 +180,61 @@ class Canbridge:
                                 evthread = Thread(target=self.iodata, args=(id+8, False,))
                                 evthread.start()
                         else:
-                            print("valuelist is Error")
+                            self.getstatus("valuelist is Error")
                             valuelist = [255, 255, 255, 255, 255, 255, 255, 255]
                             self.iddict[id][2] = valuelist
+                            fidlog = Thread(target=self.log_modbustimeout, args=(retry, id), daemon=True)
+                            fidlog.start()
                     else:
-                        failid = self.startid - 1
-                        # ID sicher auf 16 Bit begrenzen
-                        elog_id = id & 0xFFFF  
-                        elog = self.int_to_bytes([elog_id, 0, 0, 0])
-                        self.iddict[failid][2] = elog
-
+                        fidlog = Thread(target=self.log_modbustimeout, args=(retry, id), daemon=True)
+                        fidlog.start()
         except Exception as e:
-            failid = self.startid - 1
-            # ID sicher auf 16 Bit begrenzen
-            elog_id = id & 0xFFFF  
-            elog = self.int_to_bytes([elog_id, 0, 0, 0])
-            self.iddict[failid][2] = elog
-            print(e)
+            fidlog = Thread(target=self.log_modbustimeout, args=(retry, id), daemon=True)
+            fidlog.start()
 
-        
+    def log_modbustimeout(self,retry, id):
+        self.status = f"timeout ID: {id}"
+        failid = self.startid - 1
+        elog_id = id
+        elog = self.int_to_bytes([elog_id, 0, 0, 0])
+        self.iddict[failid][2] = elog
+        self.reset_modbustimeout(failid, self.cycle * 2)
+    
+    def reset_modbustimeout(self, failid, cycle):
+        time.sleep(cycle)
+        elog = self.int_to_bytes([65535, 65535, 65535, 65535])
+        self.iddict[failid][2] = elog
+
+
     ## @brief Führt paralleles Auslesen aller IO‑Daten durch.
     #  @param detect Wenn True, alternativer Thread‑Startmodus.
     def thread_io_data(self, detect = False):
-        for id in self.iddict.keys():
-            if not id in self.deactivadedID:
-                if detect == False:
-                    rv = Thread(target=self.iodata, args=(id,))
-                else:
-                    # wird nur einmalig bei der initialisierung ausgeführt um den Portstatus ( belegt, nicht belegt, health ) zu bekommen
-                    rv = Thread(target=self.iodata, args=(id, False,))
-                rv.start()
-                time.sleep(self.pause_modbus)
+        try:
+            for id in self.iddict.keys():
+                if not id in self.deactivadedID:
+                    if id >= self.startid:
+                        if detect == False:
+                            rv = Thread(target=self.iodata, args=(id,))
+                            rv.start()
+                            # print(f"id:{id}, detect:{detect}")
+                        else:
+                            # wird nur einmalig bei der initialisierung ausgeführt um den Portstatus ( belegt, nicht belegt, health ) zu bekommen
+                            rv = Thread(target=self.iodata, args=(id, False,))
+                            rv.start()
+                            # print(f"id:{id}, detect:{detect}")
+                        time.sleep(self.pause_modbus)
+        except Exception as e:
+            print(f"fehler{e}")
     
     ## @brief Erstellt IP‑Liste aus Subnetz, Startadresse & Modulanzahl.
     def setip(self):
         for ip in range(0, self.module):
-            modulip = self.startip + ip
-            self.iplist.append(self.subnet + str(modulip))
-
+            try:
+                modulip = self.startip + ip
+                self.iplist.append(self.subnet + str(modulip))
+            except Exception as e:
+                self.status = f"Fehler in der IP-Berechnung {e}"
+                raise
             
     ## @brief Baut vollständiges ID‑Mapping (ID → IP → Register → Bytewerte).
     def copy_temp_to_upload(self):
@@ -222,28 +244,40 @@ class Canbridge:
 
     ## @brief Berechnet maximale Kanal‑ und ID‑Anzahl.
     def setmaxchannels(self):
-        self.maxchn = self.channelspermodul * self.module
-        self.maxid = self.maxchn * 2
+        maxchn = self.channelspermodul * self.module
+        maxid = maxchn * 2
+        self.maxchn = maxchn
+        self.maxid = maxid
+        return maxid
 
     ## @brief Baut vollständiges ID‑Mapping (ID → IP → Register → Bytewerte).
     #  @details Ruft im Anschluss dict_to_dbc() auf.
     def set_id_dict(self):
-        dummybytelist = [255, 255, 255, 255, 255, 255, 255, 255]
-        kanalregister = self.diagregister + self.eventregister
-        for modul in range(self.module):
-            register = 0
-            ip = self.iplist[modul]
-            self.status = f"Modul mir der Adresse {ip} wird konfiguriert"
-            print(f"Modul: {modul}, IP: {ip}")  # Debugging-Ausgabe
-            if self.module == 1:
-                lastid = float(self.maxid / self.module)
-            lastid = float(self.maxid / self.module)
-            for id in range(int(lastid)):
-                self.iddict[self.startid + id + modul * int(self.maxid / self.module)] = [ip, kanalregister[register], dummybytelist]
-                print(f"{id} {self.startid + id + modul * int(self.maxid / self.module)} { kanalregister[register]}")
-                register = (register + 1) % 24
-            modul = modul + 1
-        self.dict_to_dbc()
+        self.setmaxchannels()
+        try:
+            dummybytelist = [255, 255, 255, 255, 255, 255, 255, 255]
+            kanalregister = self.diagregister + self.eventregister
+            oldid = 0
+            loopcount = 1
+            for modul in range(self.module):
+                register = 0
+                ip = self.iplist[modul]
+                # self.status = f"Modul mir der Adresse {ip} wird konfiguriert"
+                self.status = f"Modul: {modul}, IP: {ip} wird konfiguriert"  # Debugging-Ausgabe
+                lastid = int(self.maxid / int(self.module))
+                print(f"lastid: {lastid}")
+                for id in range(int(lastid)):
+                    self.iddict[self.startid + oldid + id] = [ip, kanalregister[register], dummybytelist]
+                    # print(f"ip:{ip}, id:{id}, {self.startid + oldid + id } { kanalregister[register]}")
+                    register = (register + 1) % 24
+                oldid = lastid * loopcount
+                loopcount = loopcount + 1
+                # time.sleep(0.1)
+            self.dict_to_dbc()
+            self.iddict[self.startid - 1] = ["System", 0, dummybytelist]
+        except Exception as e:
+            self.status = f"Fehler beim erstellen des Objekts {e}"
+            raise
         
     ## @brief Initialisiert CAN‑Hardwareobjekt.
     def inithw(self):
@@ -256,7 +290,6 @@ class Canbridge:
                 if not value[2] == None:
                     msg = can.Message(arbitration_id=key, data=value[2])
                     self.bus.send(msg)
-                    # time.sleep(self.pause_modbus)
 
     ## @brief Schreibt Identifikationsdaten eines Sensors als XML.
     #  @param data Dictionary der IO‑Link‑Identifikationsobjekte.
@@ -269,11 +302,10 @@ class Canbridge:
             for key, value in data.items():
                 element = ET.SubElement(root, aliasDict[key])
                 element.text = str(value)
-                print(str(key) + "||" +str(value))
+                self.getstatus = str(key) + "||" +str(value)
             tree = ET.ElementTree(root)
             if not filename == "SN.xml":
                 tree.write(f"./uploads/{filename}", encoding='utf-8', xml_declaration=True )
-            print(filename)
     
     ## @brief Führt IO‑Link Acyclic Read (Identifikationsobjekte) aus.
     #  @param hostip  IP des IO‑Link‑Masters.
@@ -285,7 +317,7 @@ class Canbridge:
         index_list = [16, 17, 18, 19, 20, 21]
         subindex = 0
         for index in index_list:
-            print(f"\n--- Abfrage Index {index} ---")
+            # self.status = f"\n--- Abfrage Index {index} ---"
             request = [0] * 22
             request[0] = port
             request[1] = index
@@ -295,7 +327,6 @@ class Canbridge:
 
             client.write_multiple_registers(500, request)
             time.sleep(0.2)
-
             response = client.read_holding_registers(0, 22)
 
             if response:
@@ -303,13 +334,12 @@ class Canbridge:
                 try:
                     ascii_string = bytes.fromhex(hex_string).decode('ascii', errors='ignore').strip('\x00')
                     identDict[index] = ascii_string.replace("/","_").replace("\x00", "").replace("OH","").replace("\x01", "").replace(" ", "").replace(".", "").replace(":", "").replace("-", "_").replace("\t", ", ")
-                    print("ASCII:", ascii_string)
+                    # self.status = f"ASCII: {ascii_string}"
                 except Exception as e:
-                    print("Fehler beim Dekodieren:", e)
-            else:
-                print("Keine Antwort erhalten.")
+                    self.status = f"Fehler beim Dekodieren: {e}"
+
             client.write_multiple_registers(500, [0]*5)
-            time.sleep(0.10)
+            # time.sleep(0.10)
         client.close()
         self.writexml(identDict)
         return identDict
@@ -393,6 +423,7 @@ class Canbridge:
     def dict_to_dbc(self):
         portDict = {}
         db = Database()
+
         def signal_add(id, idict, register): 
             signallist = []
             start = {0:0, 1:16, 2:32, 3:48}
@@ -411,39 +442,60 @@ class Canbridge:
                             else:
                                 signalcomment = f"IOLink {str(signalname)}"
                 except Exception as e:
-                    print(e)
+                    self.status = f"DBC {e}"
                 signal = self.check_known_sensors(signalname, value, signalcomment, idict, register)
                 signallist.append(signal)
                 self.status = f"{signalname} zur dbc hinzugefügt"
             return signallist
 
         for key, value in self.iddict.items():
-            identDict = None
-            if value[1] in self.diagregister:  
-                port = int((value[1]-1)/1000) 
-                identDict = self.iolink_identifikation(value[0], port)
-                portDict[port] = identDict
-            if value[1] in self.eventregister:  
-                port = int((value[1]/10)-2) 
-                identDict = portDict[port]
-            signallist = signal_add(key, identDict, value[1])
-            max_bit_position = max(signal.start + signal.length for signal in signallist)
-            message_length = (max_bit_position + 7) // 8
-            message = Message(
-                frame_id=key,
-                name=f'ExampleMessage{key}',
-                length=message_length,
-                signals=signallist
-            )
-            try:
-                db.messages.append(message)
-            except Exception as e:
-                print(e)
-                pass
+            # print(key,value)
+            if not value[0] == "System":
+                identDict = None
+                if value[1] in self.diagregister:  
+                    port = int((value[1]-1)/1000) 
+                    identDict = self.iolink_identifikation(value[0], port)
+                    portDict[port] = identDict
+                if value[1] in self.eventregister:  
+                    port = int((value[1]/10)-2) 
+                    identDict = portDict[port]
+                signallist = signal_add(key, identDict, value[1])
+                max_bit_position = max(signal.start + signal.length for signal in signallist)
+                message_length = (max_bit_position + 7) // 8
+                message = Message(
+                    frame_id=key,
+                    name=f'ExampleMessage{key}',
+                    length=message_length,
+                    signals=signallist
+                )
+                try:
+                    db.messages.append(message)
+                except Exception as e:
+                    self.status = f"Fehler beim erstellen der DBC: {e}"
+                    pass
+            with open(self.dlfile, 'w', encoding="iso-8859-1") as f:
+                f.write(db.as_dbc_string())
 
-        with open(self.dlfile, 'w', encoding="iso-8859-1") as f:
-            self.status = f"{f} wird ins DBC übernommen"
-            f.write(db.as_dbc_string())
+
+        ## @brief Berechnet minimale Kanal‑Cycle‑Time basierend auf aktiven Ports.
+    #  @return Zeit pro Port.
+    def check_min_cycleTime(self):
+        posiblePorts = (len(self.iddict.items()) -1) * 0.5
+        deactivadedPorts = len(self.deactivadedID) * 0.5
+        activePorts = (posiblePorts - deactivadedPorts) 
+        cyclePerPort = self.cycle / activePorts
+        self.pause_modbus = (self.cycle * 0.5) / activePorts  
+        self.cycletime = cyclePerPort
+        view = (
+        f"iddict={len(self.iddict)}, "
+        f"deact={len(self.deactivadedID)}, "
+        f"possible={posiblePorts}, "
+        f"active={activePorts}, "
+        f"cycle={self.cycle}, "
+        f"cycletime/Port={cyclePerPort}, "
+        f"pause_modbus={self.pause_modbus}"
+        )
+        return view
 
 
     ## @brief Hauptschleife: IO lesen → CAN senden → Zykluszeit warten.
@@ -521,8 +573,7 @@ class CanbridgeWeb:
             result = subprocess.run(command, shell=True, capture_output=True, text=True, check=True)
             return result.stdout.strip()
         except subprocess.CalledProcessError as e:
-            print(f"Error executing command: {e}")
-            self.getstatus(e)
+            self.getstatus(f"Error executing command: {e}")
             self.get_myip()
             return None
 
@@ -534,8 +585,7 @@ class CanbridgeWeb:
             result = subprocess.run(command, shell=True, capture_output=True, text=True, check=True)
             return result.stdout.strip()
         except subprocess.CalledProcessError as e:
-            print(f"Error executing command: {e}")
-            self.getstatus(e)
+            self.getstatus(f"Error executing command: {e}")
             return None
         
     ## @brief Liefert den Betriebssystemnamen.
@@ -546,8 +596,7 @@ class CanbridgeWeb:
             result = subprocess.run(command, shell=True, capture_output=True, text=True, check=True)
             return result.stdout.strip()
         except subprocess.CalledProcessError as e:
-            print(f"Error executing command: {e}")
-            self.getstatus(e)
+            self.getstatus(f"Error executing command: {e}")
             return("Windows")
     
     ## @brief Auswahl des passenden CAN‑Treibers je nach OS.
@@ -556,7 +605,7 @@ class CanbridgeWeb:
             self.canhw = {"Socketcan" : "socketcan" } 
             self.knoten = {"Can0":"can0", "VCan0":"vcan0" }
         else:
-            self.canhw = {"Ixxat" : "ixxat" , "Peak" : 'pcan'} 
+            self.canhw = {"Ixxat" : "ixxat" , "Peak" : 'pcan'}
             self.knoten = {"Channel 0" : "0" }
 
     ## @brief Priorisiert Modbus‑TCP Port 502 mittels Shellskript.
@@ -565,9 +614,9 @@ class CanbridgeWeb:
         try:
             command = "bash qosPrio502.sh "
             result = subprocess.run(command, shell=True, capture_output=True, text=True, check=True)
-            print(result.stdout.strip())
+            self.getstatus(result.stdout.strip())
         except subprocess.CalledProcessError as e:
-            print(f"Error executing command: {e}")
+            self.getstatus(f"Error executing command: {e}")
             self.getstatus(f"Fehler {e} beim Priorisieren des Port 502")
             return None
        
@@ -622,18 +671,18 @@ class CanbridgeWeb:
                     pass
                 subprocess.run("sudo ip link set up vcan0" , shell=True, check=True, capture_output=True, text=True)
                 result = subprocess.run(f"ip -details link show {interface}", shell=True, check=True, capture_output=True, text=True)
-                print(result.stdout)
+                self.getstatus(f"result of set interface: {result.stdout}")
             except subprocess.CalledProcessError as e:
-                print(f"An error occurred while setting the CAN interface: {e.stderr}")
+                self.getstatus(f"An error occurred while setting the CAN interface: {e.stderr}")
                 raise
         else:
             try:
                 subprocess.run(f"sudo ip link set {interface} down", shell=True, check=True, capture_output=True, text=True)
                 subprocess.run(f"sudo ip link set {interface} up ", shell=True, check=True, capture_output=True, text=True)
                 result = subprocess.run(f"ip -details link show {interface}", shell=True, check=True, capture_output=True, text=True)
-                print(result.stdout)
+                self.getstatus(f"result of set interface: {result.stdout}")
             except subprocess.CalledProcessError as e:
-                print(f"An error occurred while setting the CAN interface: {e.stderr}")
+                self.getstatus(f"An error occurred while setting the CAN interface: {e.stderr}")
                 raise
 
     ## @brief Liest POST‑Parameter des Webinterfaces und wandelt sie in ein dict um.
@@ -651,9 +700,8 @@ class CanbridgeWeb:
                         else:
                             cmddict[option] = int(request.form[option])
                 except Exception as e:
-                    print(e)
-                    self.getstatus(e)
-            print(cmddict)
+                    self.getstatus(f"Fehler bei config: {e}")
+            self.getstatus(cmddict)
             self.ex(cmddict)
 
     ## @brief Konfiguriert die CAN‑Bridge anhand der Web‑Parameter.
@@ -661,7 +709,6 @@ class CanbridgeWeb:
     def config(self, cmddict):
         self.cb = Canbridge()
         self.cb.running = False
-        status = None
         try:
             self.cb.iddict = {}
             self.cb.startip = cmddict['startip']
@@ -672,7 +719,7 @@ class CanbridgeWeb:
             self.cb.setip()
             self.cb.setmaxchannels()
             self.cb.inithw()
-            self.bash_set_can_interface(cmddict['knoten'])
+            # self.bash_set_can_interface(cmddict['knoten'])
             self.cb.copy_temp_to_upload()
             config = Thread(target=self.cb.set_id_dict , args=())
             config.start()
@@ -680,61 +727,71 @@ class CanbridgeWeb:
                 self.getstatus(f"{self.cb.status}")     
             self.detect()
             self.setdeactivaded()
-            view = self.check_min_cycleTime()                                                                                                                                                                                                                                                                          
+            view = self.cb.check_min_cycleTime()                                                                                                                                                                                                                                                                          
             self.show(view)
-
         except Exception as e:
-            print(e)
-            self.getstatus(e)
+            self.getstatus(f"Fehler bei der Konfiguration: {e}")
 
-    ## @brief Berechnet minimale Kanal‑Cycle‑Time basierend auf aktiven Ports.
-    #  @return Zeit pro Port.
-    def check_min_cycleTime(self):
-        posiblePorts = len(self.cb.iddict.items()) * 0.5
-        deactivadedPorts = len(self.cb.deactivadedID) * 0.5
-        activePorts = (posiblePorts - deactivadedPorts) 
-        cyclePerPort = self.cb.cycle / activePorts
-        self.cb.pause_modbus = (self.cb.cycle * 0.5) / activePorts  
-        self.cycletime = cyclePerPort
-        view = (
-        f"iddict={len(self.cb.iddict)}, "
-        f"deact={len(self.cb.deactivadedID)}, "
-        f"possible={posiblePorts}, "
-        f"active={activePorts}, "
-        f"cycle={self.cb.cycle}, "
-        f"cycletime/Port={cyclePerPort}, "
-        f"pause_modbus={self.cb.pause_modbus}"
-        )
-        return view
+    # ## @brief Berechnet minimale Kanal‑Cycle‑Time basierend auf aktiven Ports.
+    # #  @return Zeit pro Port.
+    # def check_min_cycleTime(self):
+    #     posiblePorts = (len(self.cb.iddict.items()) -1) * 0.5
+    #     deactivadedPorts = len(self.cb.deactivadedID) * 0.5
+    #     activePorts = (posiblePorts - deactivadedPorts) 
+    #     cyclePerPort = self.cb.cycle / activePorts
+    #     self.cb.pause_modbus = (self.cb.cycle * 0.5) / activePorts  
+    #     self.cycletime = cyclePerPort
+    #     view = (
+    #     f"iddict={len(self.cb.iddict)}, "
+    #     f"deact={len(self.cb.deactivadedID)}, "
+    #     f"possible={posiblePorts}, "
+    #     f"active={activePorts}, "
+    #     f"cycle={self.cb.cycle}, "
+    #     f"cycletime/Port={cyclePerPort}, "
+    #     f"pause_modbus={self.cb.pause_modbus}"
+    #     )
+    #     return view
+
 
     ## @brief Führt eine Sensor‑Belegungserkennung durch.
     #  @return dict mit (IP, Kanal) → Status
     def detect(self):
-        belegung = {}
-        kanal = 1
-        self.cb.thread_io_data(detect=True)
-        for key, value in self.cb.iddict.items():
-            if value[1] in self.cb.diagregister:
-                belegung[(value[0], kanal)] = value[2][0]
-            kanal = kanal + 1
-            if kanal > 8:
-                kanal = 1
-        self.belegung = belegung
+        try:
+            belegung = {}
+            kanal = 1
+            self.cb.thread_io_data(detect=True)
+            for key, value in self.cb.iddict.items():
+                if int(key) < int(self.cb.startid):
+                    continue
+                if value[1] in self.cb.diagregister:
+                    belegung[(value[0], kanal)] = value[2][0]
+                kanal = kanal + 1
+                if kanal > self.cb.maxchn:
+                    kanal = 1
+            self.belegung = belegung
+        except Exception as e:
+            self.getstatus(f"Fehler in detect: {e}")
+
 
     ## @brief deaktiviert nicht belegte Kanäle.
     def setdeactivaded(self):
+        self.cb.deactivadedID = []
         kanal = 1
         try:
             for key, value in self.cb.iddict.items():
-                port = self.belegung[(value[0], kanal)]
+                if key < self.cb.startid:
+                    continue
+                port = value[2][0]
+                print(f"Port:{port}")
                 if port == 7:
                     self.cb.deactivadedID.append(key)
-                    self.getstatus(f"{key} wurde deaktiviert")
+                    self.cb.deactivadedID.append(key+8)
+                    print(f"{hex(key)} wurde deaktiviert")
                 kanal = kanal + 1
-                if kanal > 8:
+                if kanal > self.cb.maxchn:
                     kanal = 1
         except Exception as e:
-            self.getstatus(e)
+            self.getstatus(f"Fehler bei der Kanaldeaktivierung: {e}")
 
     ## @brief Zeigt die CAN‑zu‑IO‑Link‑Zuordnung an.
     def show(self, head = ""):
@@ -746,6 +803,8 @@ class CanbridgeWeb:
         view = f"{view}\tCanId \t : \t Port \t : \t IP Modul \t : \t State \t : \t Reg \t\n"
         try:
             for key, value in self.cb.iddict.items():
+                if key == self.cb.startid-1:
+                    continue
                 port = belegung[(value[0], kanal)]
                 if not port == 255:
                     view = (f"{view}\t {key} \t : \t {kanal} \t : \t {value[0]} \t : \t {status[port]} \t : \t {value[1]} \t\n")
@@ -754,7 +813,8 @@ class CanbridgeWeb:
                 kanal = kanal + 1
                 if kanal > 8:
                     kanal = 1
-            if self.cycletime < 0.01:
+                self.getstatus(view)
+            if self.cb.cycletime < 0.01:
                 error = (
                     f'<font color="#FFC72C">'
                     f'Achtung: Abtastrate {self.cb.cycle * 1000:.0f} ms → '
@@ -765,16 +825,19 @@ class CanbridgeWeb:
                 )
                 view = (f"{error}{view}")
             self.getstatus(view)
-        except:
-            self.getstatus("Error, bitte prüfen ob Sensor angeschlossen")
+        except Exception as e:
+            self.getstatus(f"Error, bitte prüfen ob Sensor angeschlossen {e}")
 
     ## @brief Startet die CAN‑Bridge (Loop).
     def run_bridge(self):
         ''' start the canbridge '''
-        self.cb.running = True
-        r = Thread(target=self.cb.runbridge, daemon=False)
-        r.start()
-        self.getstatus("Bridge aktiv")
+        if not self.cb.running == True:
+            self.cb.running = True
+            r = Thread(target=self.cb.runbridge, daemon=True)
+            r.start()
+            self.getstatus("Bridge aktiv")
+        else:
+             self.getstatus("Bridge läuft bereits")
     
     ## @brief Stoppt die CAN‑Bridge.
     def stop_bridge(self):
@@ -831,9 +894,10 @@ class CanbridgeWeb:
         # loop_thread.daemon = True  # Damit der Loop-Thread automatisch beendet wird, wenn die Hauptanwendung beendet wird
         # loop_thread.start()
         # webbrowser.get().open("http://127.0.0.1:8081")
-        self.app.run(debug=True,  host='0.0.0.0' ,port=8082)
+        self.app.run(debug=False,  host='0.0.0.0' ,port=8082)
         # serve(self.app,  port=8082, threads=30)
         # self.cache = Cache(self.app, config={'CACHE_TYPE': 'simple', 'CACHE_DEFAULT_TIMEOUT': 30})
+
 
 
     ## @brief Setzt den aktuellen Status für das Webinterface.
@@ -841,15 +905,180 @@ class CanbridgeWeb:
     def getstatus(self, status):
         self.status = status
 
+class CanbridgeCMD:
+    def __init__(self):
+        self.cb = Canbridge()
+        self.cs = None
+        self.cg = None
+        self.comments = {}
+        self.candb = None
+        self.myip = None
+        self.status = self.cb.status
+        self.cb.id = 700
+        self.cb.startid = 800
+        self.cb.maxchn = 8
+        self.cb.subnet = "192.168.1."
+        self.cb.startip = None
+        self.channelspermodul = 8
+        self.cb.module = 2
+        self.cb.cycle = None 
+        self.savefile = None
+        self.belegung = None
+        self.cb.cycle = None
+        self.cb.bus = None
+        self.cb.startip = None
+        self.cb.deactivadedID = []
+
+
+    #     ## @brief Berechnet minimale Kanal‑Cycle‑Time basierend auf aktiven Ports.
+    # #  @return Zeit pro Port.
+    # def check_min_cycleTime(self):
+    #     posiblePorts = (len(self.cb.iddict.items()) -1) * 0.5
+    #     deactivadedPorts = len(self.cb.deactivadedID) * 0.5
+    #     activePorts = (posiblePorts - deactivadedPorts) 
+    #     cyclePerPort = self.cb.cycle / activePorts
+    #     self.cb.pause_modbus = (self.cb.cycle * 0.5) / activePorts  
+    #     self.cycletime = cyclePerPort
+    #     view = (
+    #     f"iddict={len(self.cb.iddict)}, "
+    #     f"deact={len(self.cb.deactivadedID)}, "
+    #     f"possible={posiblePorts}, "
+    #     f"active={activePorts}, "
+    #     f"cycle={self.cb.cycle}, "
+    #     f"cycletime/Port={cyclePerPort}, "
+    #     f"pause_modbus={self.cb.pause_modbus}"
+    #     )
+    #     return view
+    
+    ## @brief Führt eine Sensor‑Belegungserkennung durch.
+    #  @return dict mit (IP, Kanal) → Status
+    def detect(self):
+        try:
+            belegung = {}
+            kanal = 1
+            # kanal = 0
+            self.cb.thread_io_data(detect=True)
+            for key, value in self.cb.iddict.items():
+                if key < self.cb.startid:
+                    continue
+                if value[1] in self.cb.diagregister:
+                    belegung[(value[0], kanal)] = value[2][0]
+                kanal = kanal + 1
+                if kanal > self.cb.maxchn:
+                    kanal = 1
+            self.belegung = belegung
+        except Exception as e:
+            print(f"Fehler in detect: {e}")
+
+    ## @brief deaktiviert nicht belegte Kanäle.
+    def setdeactivaded(self):
+        self.cb.deactivadedID = []
+        kanal = 1
+        try:
+            for key, value in self.cb.iddict.items():
+                if key < self.cb.startid:
+                    continue
+                port = value[2][0]
+                if port == 7: # 7 ist value für nichts angeschlossen
+                    self.cb.deactivadedID.append(key)
+                    self.cb.deactivadedID.append(key+8)
+                    print(f"{hex(key)} wurde deaktiviert")
+                kanal = kanal + 1
+                if kanal > self.cb.maxchn:
+                    kanal = 1
+        except Exception as e:
+            print(f"Fehler bei der Kanaldeaktivierung: {e}")
+
+
+    ## @brief Startet die CAN‑Bridge (Loop).
+    def run(self):
+        ''' start the canbridge '''
+        if not self.cb.running == True:
+            self.cb.running = True
+            r = Thread(target=self.cb.runbridge, daemon=False)
+            r.start()
+            print("Bridge aktiv")
+        else:
+            print("Bridge läuft bereits")
+
 
 ## @brief Hauptfunktion zum Starten der Weboberfläche.
 #  @details
 #    Wird ausgeführt, wenn das Script direkt gestartet wird.
-def main():
-    cb = CanbridgeWeb()
-    cb.run()
+
+
+
+def stop_canbridge():
+    my_pid = os.getpid()
+    try:
+        for proc in psutil.process_iter(['pid', 'cmdline']):
+            cmdline = proc.info['cmdline'] or []
+            if len(cmdline) < 2:
+                continue
+            script = os.path.basename(cmdline[1])
+            if script == "canbridge.py" and proc.pid != my_pid:
+                print(f"Beende Canbridge PID {proc.pid}")
+                os.kill(proc.pid, signal.SIGTERM)
+                return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, IndexError) as e:
+        print(e)
+    return True
+
+def setup_bridge(cmd):
+    try:
+        cc=CanbridgeCMD()
+        cc.cb.startid = cmd.get('startid', 800)
+        cc.cb.startip = cmd.get('startip', 247)
+        cc.cb.module = cmd.get('module', 2)
+        cc.cb.bus = cmd.get('bus', 'vcan0')
+        cc.cb.cycle = cmd.get('cycle', 1)
+        cc.cb.setip()
+        cc.cb.setmaxchannels()
+        cc.cb.inithw()
+        return cc
+    except:
+        return None
+
+def config_bridge(cc):
+    # cc.bash_set_can_interface(cmddict['knoten'])
+    cc.cb.copy_temp_to_upload()
+    config = Thread(target=cc.cb.set_id_dict , args=())
+    config.start()
+    while config.is_alive():
+        print(f"{cc.cb.status}")
+        time.sleep(0.5)     
+    cc.detect()
+    cc.setdeactivaded()
+    cc.cb.check_min_cycleTime()
+    return cc
+
+def main(args):
+    if args.config:
+        cfg = json.loads(args.config)
+        if cfg.get("mode") == "remote":
+            print("Remote-Modus")
+            while not stop_canbridge() == True:
+                print("Web beenden")    
+        cc = setup_bridge(cfg)
+        canbridge = config_bridge(cc)
+    else:
+        canbridge = CanbridgeWeb()
+    if canbridge:
+        canbridge.run()
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Optionen Canbridge")
+    parser.add_argument("-j", "--config", help="json config")
+    return parser.parse_args()
+# def main(args):
+#     cb = CanbridgeWeb()
+#     cb.run()
 
 
 ## @brief Eintrittspunkt des Programms (wenn als Skript ausgeführt).
 if __name__ == '__main__':
-    main()
+
+    args = parse_args()
+    main(args)
+
+
